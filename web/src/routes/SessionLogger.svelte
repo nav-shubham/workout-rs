@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { api } from '../lib/api';
   import { restTimer } from '../lib/timer.svelte';
   import {
@@ -64,19 +65,42 @@
     return `${seId}:${setNumber}`;
   }
 
-  function ensureDraft(se: SessionExercise, setNumber: number): DraftSet {
+  function makeDefaultDraft(se: SessionExercise, setNumber: number): DraftSet {
+    const prevSet = se.sets.find((s) => s.set_number === setNumber - 1);
+    return {
+      value_done: prevSet?.value_done ?? se.target_value,
+      added_weight: prevSet?.added_weight ?? se.target_added_weight,
+      difficulty_note: prevSet?.difficulty_note ?? '',
+      rest_seconds: se.target_rest_seconds,
+      saving: false,
+    };
+  }
+
+  function seedDraftsForSession(sess: WorkoutSessionDetail) {
+    const next: Record<string, DraftSet> = { ...drafts };
+    for (const se of sess.exercises) {
+      const maxLogged = se.sets.reduce((m, s) => Math.max(m, s.set_number), 0);
+      const count = Math.max(se.target_sets, maxLogged);
+      for (let setNo = 1; setNo <= count; setNo++) {
+        const key = draftKey(se.id, setNo);
+        if (!next[key]) {
+          next[key] = makeDefaultDraft(se, setNo);
+        }
+      }
+    }
+    drafts = next;
+  }
+
+  function getOrCreateDraft(se: SessionExercise, setNumber: number): DraftSet {
     const key = draftKey(se.id, setNumber);
     if (!drafts[key]) {
-      const prevSet = se.sets.find((s) => s.set_number === setNumber - 1);
-      drafts[key] = {
-        value_done: prevSet?.value_done ?? se.target_value,
-        added_weight: prevSet?.added_weight ?? se.target_added_weight,
-        difficulty_note: prevSet?.difficulty_note ?? '',
-        rest_seconds: se.target_rest_seconds,
-        saving: false,
-      };
+      drafts[key] = makeDefaultDraft(se, setNumber);
     }
     return drafts[key];
+  }
+
+  function readDraft(se: SessionExercise, setNumber: number): DraftSet {
+    return drafts[draftKey(se.id, setNumber)] ?? makeDefaultDraft(se, setNumber);
   }
 
   function parseStartMs(iso: string): number {
@@ -85,11 +109,12 @@
     return Number.isNaN(ms) ? Date.now() : ms;
   }
 
-  async function load() {
+  async function load(id: number) {
     loading = true;
     error = '';
     try {
-      const [sess, exList] = await Promise.all([api.getSession(sessionId), api.listExercises()]);
+      const [sess, exList] = await Promise.all([api.getSession(id), api.listExercises()]);
+      seedDraftsForSession(sess);
       session = sess;
       allExercises = exList;
       finishNotes = sess.notes;
@@ -102,8 +127,11 @@
   }
 
   $effect(() => {
-    void sessionId;
-    void load();
+    const id = sessionId;
+    untrack(() => {
+      drafts = {};
+      void load(id);
+    });
   });
 
   $effect(() => {
@@ -138,7 +166,7 @@
 
   async function logPlannedSet(se: SessionExercise, setNo: number) {
     if (!session) return;
-    const draft = ensureDraft(se, setNo);
+    const draft = getOrCreateDraft(se, setNo);
     if (draft.saving) return;
     draft.saving = true;
     try {
@@ -154,6 +182,17 @@
         completed: true,
       });
       se.sets = [...se.sets, created].sort((a, b) => a.set_number - b.set_number);
+      // Pre-fill next unlogged set with this set's values for quick progression
+      const nextKey = draftKey(se.id, setNo + 1);
+      if (!se.sets.some((s) => s.set_number === setNo + 1)) {
+        drafts[nextKey] = {
+          value_done: created.value_done,
+          added_weight: created.added_weight,
+          difficulty_note: created.difficulty_note,
+          rest_seconds: created.rest_seconds,
+          saving: false,
+        };
+      }
       restTimer.start(created.rest_seconds, se.exercise_name);
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Failed to save set', 'err');
@@ -188,7 +227,9 @@
   }
 
   function addExtraSetRow(se: SessionExercise) {
-    se.target_sets = Math.max(se.target_sets, se.sets.length) + 1;
+    const nextCount = Math.max(se.target_sets, se.sets.length) + 1;
+    se.target_sets = nextCount;
+    getOrCreateDraft(se, nextCount);
   }
 
   function handleValueKeydown(
@@ -206,7 +247,7 @@
         existing.value_done = nextVal;
         void updateLoggedSet(se, existing, { value_done: nextVal });
       } else {
-        const draft = ensureDraft(se, setNo);
+        const draft = getOrCreateDraft(se, setNo);
         draft.value_done = Math.max(0, draft.value_done + delta);
       }
     } else if (ev.key === 'Enter') {
@@ -237,6 +278,7 @@
         target_value: Math.max(1, addTargetValue),
         target_rest_seconds: Math.max(0, addRestSeconds),
       });
+      seedDraftsForSession(updated);
       session = updated;
       showAddModal = false;
       collapsed[addSection] = false;
@@ -430,7 +472,7 @@
 
                   {#each setNums as setNo (setNo)}
                     {@const existing = loggedSet(se, setNo)}
-                    {@const draft = ensureDraft(se, setNo)}
+                    {@const draft = readDraft(se, setNo)}
                     <div
                       class="grid grid-cols-[44px_150px_92px_1fr_76px_96px_32px] gap-2 items-center px-2 py-1.5 rounded-lg border transition-colors {existing
                         ? 'bg-emerald-500/8 border-emerald-500/35'
@@ -626,7 +668,7 @@
                         type="button"
                         onclick={() => {
                           const nextNo = setNums.find((n) => !loggedSet(se, n)) ?? setNums[setNums.length - 1];
-                          const d = ensureDraft(se, nextNo);
+                          const d = getOrCreateDraft(se, nextNo);
                           d.difficulty_note = chip;
                         }}
                         class="text-[11px] px-2 py-0.5 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700"

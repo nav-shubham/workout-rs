@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { api } from '../lib/api';
   import {
     DAY_NAMES,
@@ -137,7 +138,7 @@
     }
   }
 
-  $effect(() => {
+  onMount(() => {
     void loadAll();
   });
 
